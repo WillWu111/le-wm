@@ -2,6 +2,7 @@ import os
 
 os.environ["MUJOCO_GL"] = "egl"
 
+import json
 import time
 from pathlib import Path
 
@@ -13,6 +14,9 @@ from omegaconf import DictConfig, OmegaConf
 from sklearn import preprocessing
 from torchvision.transforms import v2 as transforms
 import stable_worldmodel as swm
+
+from jepa import JEPA
+from module import ARPredictor, Embedder, MLP
 
 def img_transform(cfg):
     transform = transforms.Compose(
@@ -45,6 +49,161 @@ def get_dataset(cfg, dataset_name):
         cache_dir=dataset_path,
     )
     return dataset
+
+
+def _resolve_local_path(path_str, cfg):
+    """Resolve path from absolute path, cwd, cache_dir, or STABLEWM_HOME."""
+    path = Path(path_str).expanduser()
+    if path.is_absolute() and path.exists():
+        return path
+
+    candidates = [Path.cwd() / path]
+
+    if cfg.get("cache_dir"):
+        candidates.append(Path(cfg.cache_dir).expanduser() / path)
+
+    stablewm_home = os.environ.get("STABLEWM_HOME")
+    if stablewm_home:
+        candidates.append(Path(stablewm_home).expanduser() / path)
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate
+
+    raise FileNotFoundError(f"Could not resolve file path: {path_str}")
+
+
+def _load_model_hparams(cfg):
+    """Load model hyperparameters from Hydra config and optional JSON override."""
+    model_cfg = OmegaConf.to_container(cfg.get("state_dict_model"), resolve=True) or {}
+
+    defaults = {
+        "encoder_scale": "tiny",
+        "patch_size": 14,
+        "img_size": cfg.eval.img_size,
+        "history_size": cfg.world.history_size,
+        "embed_dim": 192,
+        "frameskip": cfg.plan_config.action_block,
+        "predictor": {
+            "depth": 6,
+            "heads": 16,
+            "mlp_dim": 2048,
+            "dim_head": 64,
+            "dropout": 0.1,
+            "emb_dropout": 0.0,
+        },
+    }
+
+    hparams = defaults | {k: v for k, v in model_cfg.items() if k != "predictor"}
+    predictor_hparams = defaults["predictor"] | model_cfg.get("predictor", {})
+    hparams["predictor"] = predictor_hparams
+
+    model_config_path = cfg.get("policy_model_config")
+    if model_config_path:
+        resolved = _resolve_local_path(model_config_path, cfg)
+        with resolved.open("r") as f:
+            json_cfg = json.load(f)
+
+        for key in ["encoder_scale", "patch_size", "img_size", "history_size", "embed_dim", "frameskip"]:
+            if key in json_cfg:
+                hparams[key] = json_cfg[key]
+
+        if "predictor" in json_cfg and isinstance(json_cfg["predictor"], dict):
+            hparams["predictor"] = hparams["predictor"] | json_cfg["predictor"]
+
+    return hparams
+
+
+def _strip_prefix_if_present(state_dict, prefix):
+    if all(k.startswith(prefix) for k in state_dict.keys()):
+        return {k[len(prefix):]: v for k, v in state_dict.items()}
+    return state_dict
+
+
+def _is_ignorable_missing_key(key):
+    return key.endswith("position_ids")
+
+
+def load_policy_from_state_dict(cfg, dataset):
+    """Instantiate JEPA architecture and load a weights-only state_dict checkpoint."""
+    weights_path = _resolve_local_path(cfg.policy_weights, cfg)
+    hparams = _load_model_hparams(cfg)
+
+    encoder = spt.backbone.utils.vit_hf(
+        hparams["encoder_scale"],
+        patch_size=hparams["patch_size"],
+        image_size=hparams["img_size"],
+        pretrained=False,
+        use_mask_token=False,
+    )
+    hidden_dim = encoder.config.hidden_size
+    action_dim = dataset.get_dim("action")
+    effective_act_dim = hparams["frameskip"] * action_dim
+
+    predictor = ARPredictor(
+        num_frames=hparams["history_size"],
+        input_dim=hparams["embed_dim"],
+        hidden_dim=hidden_dim,
+        output_dim=hidden_dim,
+        **hparams["predictor"],
+    )
+
+    action_encoder = Embedder(input_dim=effective_act_dim, emb_dim=hparams["embed_dim"])
+    projector = MLP(
+        input_dim=hidden_dim,
+        output_dim=hparams["embed_dim"],
+        hidden_dim=2048,
+        norm_fn=torch.nn.BatchNorm1d,
+    )
+    predictor_proj = MLP(
+        input_dim=hidden_dim,
+        output_dim=hparams["embed_dim"],
+        hidden_dim=2048,
+        norm_fn=torch.nn.BatchNorm1d,
+    )
+
+    model = JEPA(
+        encoder=encoder,
+        predictor=predictor,
+        action_encoder=action_encoder,
+        projector=projector,
+        pred_proj=predictor_proj,
+    )
+
+    checkpoint = torch.load(weights_path, map_location="cpu")
+    if isinstance(checkpoint, dict) and "state_dict" in checkpoint:
+        checkpoint = checkpoint["state_dict"]
+    if not isinstance(checkpoint, dict):
+        raise TypeError(f"Expected a state_dict dict in {weights_path}, got {type(checkpoint)}")
+
+    candidates = [
+        checkpoint,
+        _strip_prefix_if_present(checkpoint, "model."),
+        _strip_prefix_if_present(checkpoint, "module."),
+        _strip_prefix_if_present(checkpoint, "model.model."),
+    ]
+
+    last_error = None
+    for candidate in candidates:
+        missing, unexpected = model.load_state_dict(candidate, strict=False)
+        non_ignorable_missing = [k for k in missing if not _is_ignorable_missing_key(k)]
+        if not non_ignorable_missing and not unexpected:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+            model = model.to(device)
+            model.eval()
+            model.requires_grad_(False)
+            model.interpolate_pos_encoding = True
+            return model, str(weights_path)
+
+        last_error = (
+            f"missing(non-ignorable)={non_ignorable_missing[:10]}, "
+            f"unexpected={unexpected[:10]}"
+        )
+
+    raise RuntimeError(
+        f"Could not load policy weights from {weights_path}. "
+        f"Last load attempt details: {last_error}"
+    )
 
 @hydra.main(version_base=None, config_path="./config/eval", config_name="pusht")
 def run(cfg: DictConfig):
@@ -83,8 +242,17 @@ def run(cfg: DictConfig):
 
     # -- run evaluation
     policy = cfg.get("policy", "random")
+    policy_weights = cfg.get("policy_weights")
 
-    if policy != "random":
+    if policy_weights:
+        model, resolved_weights_path = load_policy_from_state_dict(cfg, dataset)
+        print(f"Loaded state_dict policy from: {resolved_weights_path}")
+        config = swm.PlanConfig(**cfg.plan_config)
+        solver = hydra.utils.instantiate(cfg.solver, model=model)
+        policy = swm.policy.WorldModelPolicy(
+            solver=solver, config=config, process=process, transform=transform
+        )
+    elif policy != "random":
         model = swm.policy.AutoCostModel(cfg.policy)
         model = model.to("cuda")
         model = model.eval()
@@ -99,11 +267,14 @@ def run(cfg: DictConfig):
     else:
         policy = swm.policy.RandomPolicy()
 
-    results_path = (
-        Path(swm.data.utils.get_cache_dir(), cfg.policy).parent
-        if cfg.policy != "random"
-        else Path(__file__).parent
-    )
+    if policy_weights:
+        results_path = _resolve_local_path(policy_weights, cfg).parent
+    else:
+        results_path = (
+            Path(swm.data.utils.get_cache_dir(), cfg.policy).parent
+            if cfg.policy != "random"
+            else Path(__file__).parent
+        )
 
     # sample the episodes and the starting indices
     episode_len = get_episodes_length(dataset, ep_indices)

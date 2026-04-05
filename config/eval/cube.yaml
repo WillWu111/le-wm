@@ -24,6 +24,9 @@ dataset:
 
 seed: 42
 policy: random # ckpt name or random
+policy_weights: null # optional path to weights-only checkpoint (state_dict)
+policy_model_config: null # optional JSON with model hyperparameters
+state_dict_model: {} # optional hydra overrides for state_dict model loading
 
 plan_config:
   horizon: 5
@@ -58,4 +61,3 @@ eval:
 
 output:
   filename: ogb_cube_results.txt
-
